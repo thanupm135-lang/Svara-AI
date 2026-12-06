@@ -1,8 +1,8 @@
 """Triage: translate the transcript to English, then let the LLM (or keywords) decide.
 
 Pipeline for one complaint:
-    speak(kn/hi/ta/te) -> translate to English -> category + urgency + sentiment
-                                              -> queue -> confidence -> review flag
+    speak(kn/hi/ta/te/ml) -> translate to English -> category + urgency + sentiment
+                                                   -> queue -> confidence -> review flag
 
 Translation is a service call, not a ticket field: the frozen ticket shape is untouched.
 """
@@ -16,40 +16,118 @@ from app.models.department import CATEGORIES, CATEGORY_TO_QUEUE, SENTIMENTS
 from app.services import routing, sentiment, translation, urgency
 from app.utils.helpers import LANGUAGES
 
-# Multilingual cues so the demo still classifies with no API key and no network.
+# Expanded Multilingual cues for offline / fallback heuristic classification
 HEURISTIC = {
     "water": [
-        "ನೀರು", "पानी", "நீர்", "தண்ணீர்", "నీరు", "water", "pipe", "ಕುಡಿಯುವ",
-        "ಪೈಪ್", "पाइप", "குழாய்", "నల్లా", "नल", "ಸೋರು", "रिसाव", "leak",
+        # Kannada & Hindi (stems: ನೀರ matches ನೀರು/ನೀರಿನ/ನೀರಿಗೆ, पान matches पानी)
+        "ನೀರ", "पान", "paani", "neeru", "ಕುಡಿಯುವ", "ಪೈಪ", "पाइप", "रिसाव",
+        # Tamil
+        "நீர்", "தண்ணீர்", "குடிநீர்", "குழாய்",
+        # Telugu
+        "నీరు", "మంచి నీళ్లు", "నల్లా",
+        # Malayalam
+        "വെള്ളം", "കുടിവെള്ളം", "പൈപ്പ്", "ചോർച്ച",
+        # English
+        "water", "pipe", "leak", "tap", "bwssb",
     ],
     "roads": [
-        "ರಸ್ತೆ", "सड़क", "சாலை", "రోడ్డు", "road", "pothole", "ಗುಂಡಿ", "गड्ढा", "குழி", "గుంత",
+        # Kannada & Hindi
+        "ರಸ್ತ", "सड़क", "rasta", "ಗುಂಡ", "गड्ढ",
+        # Tamil
+        "சாலை", "தெரு", "குழி",
+        # Telugu
+        "రోడ్డు", "వీధి", "గుంత",
+        # Malayalam
+        "റോഡ്", "തെരുവ്", "കുഴി",
+        # English
+        "road", "pothole", "street", "footpath", "tar",
     ],
     "electricity": [
-        "ವಿದ್ಯುತ್", "बिजली", "மின்சாரம்", "విద్యుత్", "power", "light", "बत्ती",
-        "ದೀಪ", "ವಿಳಕು", "விளக்கு", "దీపం", "ಕರೆಂಟ್", "transformer", "streetlight",
+        # Kannada & Hindi
+        "ವಿದ್ಯುತ", "बिजल", "vidyut", "bijli", "ದೀಪ", "बत्ती", "ಕರೆಂಟ",
+        # Tamil
+        "மின்சார", "கரண்ட்", "விளக்கு",
+        # Telugu
+        "విద్యుత", "కరెంట", "దీపం",
+        # Malayalam
+        "വൈദ്യുതി", "കറന്റ്", "വിളക്ക്", "ട്രാൻസ്ഫോർമർ",
+        # English
+        "power", "light", "street light", "streetlight", "street lamp",
+        "transformer", "bescom", "voltage",
     ],
-    "sanitation": ["ಕಸ", "कचरा", "குப்பை", "చెత్త", "garbage", "toilet", "ಶೌಚಾಲಯ", "trash"],
+    "sanitation": [
+        # Kannada & Hindi
+        "ಕಸ", "कचर", "kachra", "ಶೌಚಾಲಯ", "toilet",
+        # Tamil
+        "குப்பை", "கழிவு", "சுகாதாரம்",
+        # Telugu
+        "చెత్త", "మురుగు", "మరుగుదొడ్డి",
+        # Malayalam
+        "മാലിന്യം", "ചെത്ത", "ടോയ്‌ലറ്റ്", "ഡ്രെയിനേജ്",
+        # English
+        "garbage", "toilet", "trash", "drainage", "sewage", "cleanliness",
+    ],
     "health": [
-        "ಆಸ್ಪತ್ರೆ", "अस्पताल", "மருத்துவமனை", "ఆసుపత్రి", "hospital", "doctor",
-        "ಜ್ವರ", "बुखार", "ஔಷಧ", "ಔಷಧ", "medicine",
+        # Kannada & Hindi
+        "ಆಸ್ಪತ್ರೆ", "अस्पताल", "aspatal", "ಜ್ವರ", "बुखार", "ಔಷಧ",
+        # Tamil
+        "மருத்துவமனை", "டாக்டர்", "காய்ச்சல்", "மருந்து",
+        # Telugu
+        "ఆసుపత్రి", "వైద్యుడు", "జ్వరం", "మందులు",
+        # Malayalam
+        "ആശുപത്രി", "ഡോക്ടർ", "പനി", "മരുന്ന്",
+        # English
+        "hospital", "doctor", "medicine", "fever", "clinic", "health",
     ],
-    "education": ["ಶಾಲೆ", "स्कूल", "பள்ளி", "పాఠశాల", "school", "teacher", "ಶಿಕ್ಷಕ"],
+    "education": [
+        # Kannada & Hindi
+        "ಶಾಲೆ", "स्कूल", "school", "ಶಿಕ್ಷಕ", "परीक्षा", "ಪರೀಕ್ಷ",
+        # Tamil
+        "பள்ளி", "ஆசிரியர்", "தேர்வு", "ஹால் டிக்கெட்",
+        # Telugu
+        "పాఠశాల", "టీచర్", "పరీక్ష", "హాల్ టికెట్",
+        # Malayalam
+        "സ്കൂൾ", "അധ്യാപകൻ", "പരീക്ഷ", "ഹാൾ ടിക്കറ്റ്",
+        # English
+        "school", "teacher", "exam", "hall ticket", "marks", "scholarship",
+    ],
 }
 
 
+# When two categories tie on keyword hits, the one that must act first wins:
+# "garbage not collected near the school" is sanitation, not education, and
+# "street light not working on our street" is electricity, not roads.
+TIE_ORDER = ("health", "electricity", "water", "sanitation", "roads", "education")
+
+
 def _score(text: str) -> dict[str, int]:
+    """One point per distinct keyword found (the lists intentionally repeat
+    words across language blocks, so they must be de-duplicated first)."""
     low = (text or "").lower()
-    return {cat: sum(1 for w in words if w.lower() in low) for cat, words in HEURISTIC.items()}
+    return {
+        cat: sum(1 for w in {word.lower() for word in words} if w in low)
+        for cat, words in HEURISTIC.items()
+    }
+
+
+def _pick_category(hits: dict[str, int]) -> str:
+    best = max(hits.values())
+    if best <= 0:
+        return "other"
+    winners = [cat for cat, score in hits.items() if score == best]
+    return min(
+        winners,
+        key=lambda cat: TIE_ORDER.index(cat) if cat in TIE_ORDER else len(TIE_ORDER),
+    )
 
 
 def heuristic_analyze(original: str, english: str = "", language: str = "kn") -> dict[str, Any]:
-    """Keyword triage over both the original and its English rendering."""
+    """Keyword triage over both the original transcript and its English translation."""
     hits_original = _score(original)
     hits_english = _score(english)
     hits = {cat: hits_original[cat] + hits_english[cat] for cat in HEURISTIC}
     best = max(hits.values())
-    category = max(hits, key=lambda c: hits[c]) if best > 0 else "other"
+    category = _pick_category(hits)
     strength = hits.get(category, 0)
 
     level = urgency.assess_urgency(f"{original} {english}", strength)
@@ -86,7 +164,7 @@ Rules:
 
 
 def llm_triage(original: str, english: str, language: str) -> Optional[dict[str, Any]]:
-    """Returns None when there is no key or no network, so the caller falls back."""
+    """Returns None when there is no key or no network, so the caller falls back to heuristic."""
     if not os.getenv("OPENAI_API_KEY"):
         return None
     try:
@@ -136,19 +214,22 @@ def llm_triage(original: str, english: str, language: str) -> Optional[dict[str,
 
 
 def analyze(text: str, language: str = "kn") -> dict[str, Any]:
-    """The one function routes call. Always returns a complete, valid verdict."""
+    """The main entrypoint for ticket triage. Always returns a complete, valid verdict."""
     english = translation.to_english(text, language)
 
     result = llm_triage(text, english["text"], language)
     if result is None:
         result = heuristic_analyze(text, english["text"], language)
         result["analyzed_by"] = "heuristic"
-    if language not in LANGUAGES:
+
+    # Normalize language code for checking (e.g. 'ml-IN' -> 'ml')
+    base_lang = language.split("-")[0].lower()
+    if base_lang not in LANGUAGES and language not in LANGUAGES:
         result["needs_human_review"] = True
 
-    # translation is reported, never stored on the ticket
+    # Translation status reporting (not persisted to DB model)
     result["translated_text"] = english["text"]
     result["translated_by"] = english["provider"]
-    if english["provider"] == "none" and english["tried"]:
+    if english["provider"] == "none" and english.get("tried"):
         result["translation_attempts"] = english["tried"]
     return result

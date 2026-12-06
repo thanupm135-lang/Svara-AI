@@ -1,4 +1,4 @@
-"""Tickets: create (auto-triaged), list (dashboard), patch (correction loop)."""
+"""Tickets: create (auto-triaged), list (dashboard), patch (correction loop), get by id."""
 
 from __future__ import annotations
 
@@ -74,6 +74,26 @@ def list_tickets(
     }
 
 
+@router.get("/tickets/{ticket_id}", summary="4b. get single ticket")
+def get_ticket(ticket_id: str) -> dict[str, Any]:
+    ticket = db.get(ticket_id)
+    if ticket is None:
+        all_tickets = db.filter()
+        ticket = next(
+            (
+                t for t in all_tickets
+                if t.get("ticket_code") == ticket_id
+                or str(t.get("id")) == str(ticket_id)
+            ),
+            None,
+        )
+
+    if ticket is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+
+    return ticket
+
+
 @router.patch("/tickets/{ticket_id}", summary="5. transcript correction + re-analysis")
 def patch_ticket(ticket_id: str, body: TicketPatch) -> dict[str, Any]:
     ticket = db.get(ticket_id)
@@ -82,51 +102,4 @@ def patch_ticket(ticket_id: str, body: TicketPatch) -> dict[str, Any]:
 
     given = body.model_dump(exclude_unset=True, exclude={"reanalyze", "reviewed_by"})
     if not given:
-        raise HTTPException(400, "nothing to update")
-
-    def snapshot() -> dict[str, Any]:
-        return {
-            "category": ticket["category"],
-            "urgency": ticket["urgency"],
-            "sentiment": ticket["sentiment"],
-            "queue": ticket["queue"],
-            "confidence": ticket["confidence"],
-            "needs_human_review": ticket["needs_human_review"],
-            "transcript": ticket["transcript_corrected"] or ticket["transcript"],
-        }
-
-    before = snapshot()
-
-    corrected_text = given.get("transcript_corrected")
-    reanalyzed = False
-    if corrected_text and body.reanalyze:
-        auto = classification.analyze(corrected_text, ticket["language"])
-        for key in TRIAGE_FIELDS:
-            if key not in given:
-                ticket[key] = auto[key]
-        reanalyzed = True
-
-    for key, value in given.items():
-        if key == "transcript_corrected":
-            if not str(value).strip():
-                raise HTTPException(400, "transcript_corrected cannot be blank")
-            ticket["transcript_corrected"] = str(value).strip()
-        else:
-            ticket[key] = value
-
-    if ticket["urgency"] == 4 or ticket["confidence"] < 0.6:
-        ticket["needs_human_review"] = True
-
-    after = snapshot()
-    diff = {k: {"from": before[k], "to": after[k]} for k in before if before[k] != after[k]}
-    ticket["updated_at"] = now()
-    ticket["corrections"].append(
-        {
-            "at": ticket["updated_at"],
-            "by": body.reviewed_by or "operator",
-            "fields": list(diff),
-            "reanalyzed": reanalyzed,
-            "diff": diff,
-        }
-    )
-    return ticket
+        raise HTTPException(400, f"no updates provided for ticket {ticket_id}")

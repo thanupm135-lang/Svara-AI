@@ -1,87 +1,134 @@
-import axios from 'axios';
+const API_BASE_URL = 'http://127.0.0.1:8001';
 
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8001';
-
-const apiClient = axios.create({
-  baseURL: API_BASE_URL,
-  timeout: 20000,
-  headers: {
-    'Content-Type': 'application/json',
-  },
-});
-
-export function extractApiError(error, fallback = 'An unexpected error occurred.') {
-  if (axios.isAxiosError(error)) {
-    if (error.response?.data?.detail) {
-      const detail = error.response.data.detail;
-      if (typeof detail === 'string') return detail;
-      if (Array.isArray(detail) && detail.length > 0) {
-        return detail.map((item) => item.msg || JSON.stringify(item)).join(' ');
-      }
+export function extractApiError(err, fallbackMessage) {
+  if (err?.response?.data?.detail) {
+    if (typeof err.response.data.detail === 'string') {
+      return err.response.data.detail;
     }
-    if (error.code === 'ECONNABORTED') {
-      return 'The request timed out. Please try again.';
-    }
-    if (!error.response) {
-      return `Cannot reach the SVARA-AI backend at ${API_BASE_URL}. Ensure the FastAPI server is running.`;
+    if (Array.isArray(err.response.data.detail)) {
+      return err.response.data.detail.map((e) => e.msg || e.message).join(', ');
     }
   }
-  return error?.message || fallback;
+  if (err?.message) {
+    return err.message;
+  }
+  return fallbackMessage || 'An unexpected error occurred while communicating with the server.';
 }
 
-export async function checkHealth() {
-  // Corrected path from /api/health to /health
-  const { data } = await apiClient.get('/health');
-  return data;
+export async function analyzeComplaint(data) {
+  let response = await fetch(`${API_BASE_URL}/api/triage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  }).catch(() => null);
+
+  if (!response || !response.ok) {
+    response = await fetch(`${API_BASE_URL}/triage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+  }
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || `Analysis failed with status ${response.status}`);
+  }
+  return await response.json();
 }
 
-export async function analyzeComplaint({ text, source_language }) {
-  // Corrected path to /api/analyze and mapped payload keys to match FastAPI expectations
-  const { data } = await apiClient.post('/api/analyze', {
-    transcript: text,
-    language: source_language || 'hi',
-  });
-  return data;
+export async function createTicket(data) {
+  let response = await fetch(`${API_BASE_URL}/api/tickets`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  }).catch(() => null);
+
+  if (!response || !response.ok) {
+    response = await fetch(`${API_BASE_URL}/tickets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+  }
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || `Ticket creation failed with status ${response.status}`);
+  }
+  return await response.json();
 }
 
-export async function createTicket(payload) {
-  const { data } = await apiClient.post('/api/tickets', payload);
-  return data;
+export async function getTickets() {
+  let response = await fetch(`${API_BASE_URL}/api/tickets`).catch(() => null);
+
+  if (!response || !response.ok) {
+    response = await fetch(`${API_BASE_URL}/tickets`);
+  }
+
+  if (!response.ok) {
+    throw new Error(`Failed to fetch tickets (Status ${response.status})`);
+  }
+  return await response.json();
 }
 
-export async function listTickets(filters = {}) {
-  const params = {};
-  if (filters.search) params.search = filters.search;
-  if (filters.category) params.category = filters.category;
-  if (filters.priority) params.priority = filters.priority;
-  if (filters.status) params.status = filters.status;
-  if (filters.department) params.department = filters.department;
+export async function getTicketByCode(ticketCode) {
+  const encoded = encodeURIComponent(ticketCode);
+  let response = await fetch(`${API_BASE_URL}/api/tickets/${encoded}`).catch(() => null);
 
-  const { data } = await apiClient.get('/api/tickets', { params });
-  return data;
+  if (!response || !response.ok) {
+    response = await fetch(`${API_BASE_URL}/tickets/${encoded}`);
+  }
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || `Ticket "${ticketCode}" not found.`);
+  }
+  return await response.json();
 }
 
-export async function getTicket(ticketCode) {
-  const cleaned = encodeURIComponent(ticketCode.trim());
-  const { data } = await apiClient.get(`/api/tickets/${cleaned}`);
-  return data;
-}
-
-export async function updateTicketStatus(ticketCode, payload) {
-  const cleaned = encodeURIComponent(ticketCode.trim());
-  const { data } = await apiClient.patch(`/api/tickets/${cleaned}`, payload);
-  return data;
-}
+export const getTicket = getTicketByCode;
 
 export async function getDashboardStats() {
-  const { data } = await apiClient.get('/api/spikes');
-  return data;
+  let response = await fetch(`${API_BASE_URL}/api/admin/stats`).catch(() => null);
+
+  if (!response || !response.ok) {
+    response = await fetch(`${API_BASE_URL}/admin/stats`).catch(() => null);
+  }
+
+  if (response && response.ok) {
+    return await response.json();
+  }
+
+  const tickets = await getTickets();
+  return {
+    total: tickets.length,
+    open: tickets.filter((t) => t.status === 'open').length,
+    in_progress: tickets.filter((t) => t.status === 'in_progress').length,
+    resolved: tickets.filter((t) => t.status === 'resolved').length,
+    critical: tickets.filter((t) => t.priority === 'urgent' || t.priority === 'critical').length,
+  };
 }
 
-export async function getDepartments() {
-  const { data } = await apiClient.get('/api/tickets');
-  return data;
-}
+export async function updateTicketStatus(ticketCode, status, remarks = '') {
+  const encoded = encodeURIComponent(ticketCode);
+  let response = await fetch(`${API_BASE_URL}/api/tickets/${encoded}/status`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status, remarks }),
+  }).catch(() => null);
 
-export default apiClient;
+  if (!response || !response.ok) {
+    response = await fetch(`${API_BASE_URL}/tickets/${encoded}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status, remarks }),
+    });
+  }
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || `Failed to update status for ticket "${ticketCode}".`);
+  }
+  return await response.json();
+}

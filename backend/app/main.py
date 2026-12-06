@@ -1,148 +1,245 @@
-"""Samvaad-Sevai backend entrypoint.
-
-Run from the backend/ folder:
-    uvicorn app.main:app --reload --port 8001
-    python -m app.main            # same thing, port-safe
-Docs: http://127.0.0.1:8001/docs
-
-Six routes, frozen:
-1. POST   /api/transcribe       audio -> transcript (+ text_en)
-2. POST   /api/analyze          transcript -> category/urgency/sentiment/queue/confidence
-3. POST   /api/tickets          create ticket (auto-analyzes if fields omitted)
-4. GET    /api/tickets          dashboard list (?language=&queue=&needs_review=)
-5. PATCH  /api/tickets/{id}     transcript correction -> optional re-analysis
-6. GET    /api/spikes           (queue, ward) clusters spiking vs baseline
-
-The ticket JSON shape lives in app/models/ticket.py and must never change shape.
-"""
-
-from __future__ import annotations
+import datetime
 import os
-import sys
-from pathlib import Path
-from typing import Any
+from typing import Optional
 
-from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
-from app.routes import auth, complaint, dashboard, ticket
-from app.services import translation
-from app.utils.helpers import UPLOAD_DIR
+from app.services import classification, translation
+from app.utils.helpers import IST, LANGUAGES
+
+app = FastAPI(title="SVARA-AI API")
+
+# allow_credentials must stay False with a wildcard origin: browsers reject
+# "Access-Control-Allow-Origin: *" on credentialed requests.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+tickets_db = {}
+
+STATUSES = ("open", "acknowledged", "in_progress", "resolved", "closed")
+
+# urgency (1..4) -> the priority label the frontend speaks
+PRIORITY_BY_URGENCY = {1: "low", 2: "medium", 3: "high", 4: "urgent"}
+
+DEPARTMENT_BY_CATEGORY = {
+    "water": "BWSSB / Water Board",
+    "roads": "PWD / Public Works Dept",
+    "electricity": "BESCOM / Local Electricity Board",
+    "sanitation": "PWD / Sanitation Cell",
+    "health": "Health Department",
+    "education": "Education Department",
+    "other": "General Administration",
+}
 
 
-def _load_dotenv() -> None:
-    """Read .env correctly whether running from root or backend/ directory."""
-    try:
-        # Check backend/.env relative to UPLOAD_DIR (backend/uploads -> backend/.env)
-        backend_env = UPLOAD_DIR.parent / ".env"
-        # Check root level .env (backend/uploads -> backend -> root/.env)
-        root_env = UPLOAD_DIR.parent.parent / ".env"
-        
-        if backend_env.exists():
-            load_dotenv(dotenv_path=backend_env)
-        elif root_env.exists():
-            load_dotenv(dotenv_path=root_env)
-        else:
-            load_dotenv()  # Fallback to standard environment lookup
-    except Exception as e:
-        print(f"[env error] Failed to load .env file: {e}", flush=True)
+def now_iso() -> str:
+    """Timestamps are IST so judges and citizens see local time."""
+    return datetime.datetime.now(IST).isoformat(timespec="seconds")
 
 
-def create_app() -> FastAPI:
-    _load_dotenv()
+class TriageRequest(BaseModel):
+    text: str
+    language: Optional[str] = "kn"
+    source_language: Optional[str] = "kn-IN"
 
-    app = FastAPI(title="Samvaad-Sevai API", version="1.1.0")
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
+
+class TicketCreate(BaseModel):
+    citizen_name: str
+    citizen_phone: Optional[str] = "0000000000"
+    user_name: Optional[str] = None
+    user_phone: Optional[str] = None
+    email: Optional[str] = None
+    transcript: str
+    transcript_corrected: Optional[str] = None
+    english_translation: Optional[str] = None
+    language: Optional[str] = "kn-IN"
+    category: Optional[str] = "other"
+    priority: Optional[str] = "medium"
+    urgency: Optional[int] = 2
+    queue: Optional[str] = "general"
+    department: Optional[str] = "General Administration"
+
+
+class StatusUpdate(BaseModel):
+    status: str
+    remarks: Optional[str] = ""
+
+
+@app.post("/api/triage")
+@app.post("/triage")
+def analyze_triage(req: TriageRequest):
+    """Translate via the failover chain, then triage with the multilingual rules.
+
+    Sync def on purpose: FastAPI runs it in a worker thread, so a slow
+    translation provider can never block the event loop.
+    """
+    if not req.text or not req.text.strip():
+        raise HTTPException(status_code=400, detail="Text field cannot be empty.")
+
+    language = req.source_language or req.language or "kn"
+    english = translation.to_english(req.text, language)
+    english_text = english["text"] or req.text
+
+    verdict = classification.heuristic_analyze(req.text, english_text, language)
+    category = verdict["category"]
+    urgency = verdict["urgency"]
+    priority = PRIORITY_BY_URGENCY.get(urgency, "medium")
+
+    return {
+        "original_transcript": req.text,
+        "english_translation": english_text,
+        "category": category,
+        "sentiment": verdict["sentiment"],
+        "priority": priority,
+        "urgency": urgency,
+        "queue": verdict["queue"],
+        "confidence": verdict["confidence"],
+        "needs_human_review": verdict["needs_human_review"],
+        "department": DEPARTMENT_BY_CATEGORY.get(category, "General Administration"),
+        "priority_reason": f"System assessed {priority} priority for {category} department routing.",
+        "translated_by": english["provider"],
+        "language": req.language or language,
+    }
+
+
+@app.post("/api/tickets")
+@app.post("/tickets")
+def create_ticket(ticket: TicketCreate):
+    # max(existing)+1, not len()+1: len() re-issues a code after any deletion.
+    numbers = [int(k.split("-")[1]) for k in tickets_db if k.startswith("TKT-")]
+    ticket_id = f"TKT-{max(numbers) + 1 if numbers else 1001}"
+    stamp = now_iso()
+
+    name = ticket.citizen_name or ticket.user_name or "Anonymous"
+    phone = ticket.citizen_phone or ticket.user_phone or "0000000000"
+    summary = ticket.transcript_corrected or ticket.english_translation or ticket.transcript
+
+    record = {
+        "id": ticket_id,
+        "ticket_code": ticket_id,
+        "citizen_name": name,
+        "user_name": name,
+        "citizen_phone": phone,
+        "user_phone": phone,
+        "email": ticket.email,
+        "transcript": ticket.transcript,
+        "transcript_corrected": summary,
+        "english_translation": summary,
+        "language": ticket.language,
+        "category": ticket.category or "other",
+        "priority": ticket.priority or "medium",
+        "urgency": ticket.urgency or 2,
+        "status": "open",
+        "queue": ticket.queue or "general",
+        "department": ticket.department or "General Administration",
+        "created_at": stamp,
+        "history": [
+            {
+                "status": "open",
+                "old_status": "none",
+                "new_status": "open",
+                "remarks": "Ticket created via SVARA-AI Multilingual Intake.",
+                "timestamp": stamp,
+                "actor": "System",
+            }
+        ],
+    }
+
+    tickets_db[ticket_id] = record
+    return record
+
+
+@app.get("/api/tickets")
+@app.get("/tickets")
+def list_tickets():
+    return list(tickets_db.values())
+
+
+@app.get("/api/tickets/{ticket_code}")
+@app.get("/tickets/{ticket_code}")
+def get_ticket(ticket_code: str):
+    record = tickets_db.get(ticket_code)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_code} not found.")
+    return record
+
+
+@app.patch("/api/tickets/{ticket_code}/status")
+@app.patch("/tickets/{ticket_code}/status")
+def update_status(ticket_code: str, body: StatusUpdate):
+    record = tickets_db.get(ticket_code)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_code} not found.")
+    if body.status not in STATUSES:
+        raise HTTPException(status_code=400, detail=f"status must be one of {list(STATUSES)}")
+
+    old_status = record["status"]
+    record["status"] = body.status
+    stamp = now_iso()
+
+    record.setdefault("history", []).append(
+        {
+            "status": body.status,
+            "old_status": old_status,
+            "new_status": body.status,
+            "remarks": body.remarks or f"Status updated to {body.status}",
+            "timestamp": stamp,
+            "actor": "Admin User",
+        }
     )
 
-    app.include_router(complaint.router)
-    app.include_router(ticket.router)
-    app.include_router(dashboard.router)
-    app.include_router(auth.router)  # empty until real auth exists
+    return record
 
-    # The clips saved by /api/transcribe are served back to the dashboard here
-    app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
 
-    INDEX_HTML = """
-<!doctype html><html><head><meta charset="utf-8">
-<title>Samvaad-Sevai</title>
+@app.get("/health", tags=["meta"])
+def health():
+    """What is actually wired right now — no optimistic labels."""
+    return {
+        "status": "ok",
+        "tickets": len(tickets_db),
+        "translation": translation.slot_status(),
+        "classification": "heuristic (multilingual rules)",
+        "languages": LANGUAGES,
+    }
+
+
+@app.get("/", response_class=HTMLResponse, tags=["meta"])
+def index():
+    return """<!doctype html>
+<html><head><meta charset="utf-8"><title>SVARA-AI API</title>
 <style>
-  body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:40px}
-  h1{font-size:22px;margin:0 0 4px}p.sub{color:#94a3b8;margin:0 0 28px;font-size:13px}
-  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px;max-width:900px}
-  a.card{display:block;padding:16px 18px;border:1px solid #1e293b;border-radius:10px;
-         background:#111c33;color:#e2e8f0;text-decoration:none;transition:.15s}
-  a.card:hover{border-color:#38bdf8;background:#16243f;transform:translateY(-1px)}
-  a.card b{display:block;font-size:14px;margin-bottom:4px}
-  a.card span{color:#94a3b8;font-size:12px;font-family:ui-monospace,monospace}
-  footer{margin-top:32px;color:#64748b;font-size:12px}
+ body{font-family:system-ui,sans-serif;margin:0;padding:40px;background:#0f172a;color:#e2e8f0}
+ h1{margin:0 0 4px;font-size:26px} p{color:#94a3b8;margin:0 0 24px}
+ a{display:block;padding:12px 16px;margin:8px 0;background:#1e293b;border:1px solid #334155;
+   border-radius:10px;color:#7dd3fc;text-decoration:none}
+ a:hover{background:#334155} code{color:#fbbf24}
 </style></head><body>
-<h1>Samvaad-Sevai API</h1>
-<p class="sub">One server, one port &mdash; every page below is a path on it.</p>
-<div class="grid">
-  <a class="card" href="/docs"><b>Swagger Docs</b><span>GET /docs</span></a>
-  <a class="card" href="/redoc"><b>ReDoc</b><span>GET /redoc</span></a>
-  <a class="card" href="/health"><b>Health / model status</b><span>GET /health</span></a>
-  <a class="card" href="/api/tickets"><b>Tickets</b><span>GET /api/tickets</span></a>
-  <a class="card" href="/api/tickets?needs_review=true"><b>Needs review</b><span>GET /api/tickets?needs_review=true</span></a>
-  <a class="card" href="/api/spikes?min_count=2"><b>Spikes</b><span>GET /api/spikes?min_count=2</span></a>
-  <a class="card" href="/uploads/"><b>Uploaded clips</b><span>GET /uploads/</span></a>
-</div>
-<footer>POST routes need a body &mdash; open them from /docs.</footer>
-</body></html>
-"""
-
-    @app.get("/", response_class=HTMLResponse, include_in_schema=False)
-    def index() -> str:
-        return INDEX_HTML
-
-    @app.get("/health", tags=["ops"])
-    def health() -> dict[str, Any]:
-        groq_key = os.getenv("GROQ_API_KEY")
-        openai_key = os.getenv("OPENAI_API_KEY")
-
-        if groq_key:
-            llm_status = "groq"
-        elif openai_key:
-            llm_status = "openai"
-        else:
-            llm_status = "heuristic"
-
-        return {
-            "status": "ok",
-            "whisper_model": os.getenv("GROQ_STT_MODEL", os.getenv("WHISPER_MODEL", "whisper-large-v3-turbo")),
-            "whisper_compute": os.getenv("WHISPER_COMPUTE", "cloud"),
-            "llm": llm_status,
-            "translation": translation.slot_status(),
-        }
-
-    return app
+<h1>SVARA-AI — Backend</h1>
+<p>
+ Backend only. Frontend runs on <code>http://127.0.0.1:5173</code>.
+</p>
+<a href="/docs">/docs — interactive API</a>
+<a href="/health">/health — live wiring</a>
+<a href="/api/tickets">/api/tickets — all tickets</a>
+<a href="/openapi.json">/openapi.json — schema</a>
+</body></html>"""
 
 
-app = create_app()
+if __name__ == "__main__":
+    import argparse
 
-
-if __name__ == "__main__":  # pragma: no cover
     import uvicorn
 
-    def _flag(name: str) -> str | None:
-        return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else None
-
-    try:
-        port = int(_flag("--port") or os.getenv("PORT") or 8001)
-    except ValueError:
-        port = 8001
-    if port <= 0:  # some shells export PORT=0
-        port = 8001
-
-    reload_flag = "--reload" in sys.argv
-    print(f"[setup] serving on http://127.0.0.1:{port}/docs", flush=True)
-    uvicorn.run("app.main:app" if reload_flag else app, host="127.0.0.1", port=port, reload=reload_flag)
+    parser = argparse.ArgumentParser(description="Run the SVARA-AI API")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=int(os.getenv("PORT", "8001")))
+    args = parser.parse_args()
+    uvicorn.run("app.main:app", host=args.host, port=args.port, reload=bool(os.getenv("RELOAD")))

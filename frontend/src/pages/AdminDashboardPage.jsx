@@ -1,414 +1,188 @@
-import { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertCircle,
-  AlertTriangle,
+  BarChart3,
   CheckCircle2,
-  Clock3,
-  Eye,
+  Clock,
   Filter,
-  FolderKanban,
   Inbox,
   Loader2,
   RefreshCw,
   Search,
-  ShieldAlert,
 } from 'lucide-react';
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Cell,
-  Pie,
-  PieChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
-import {
-  PriorityBadge,
-  SentimentBadge,
-  StatusBadge,
-} from '../components/Badges';
-import {
-  extractApiError,
-  getDashboardStats,
-  getDepartments,
-  listTickets,
-} from '../services/api';
+import { PriorityBadge, StatusBadge } from '../components/Badges';
+import { getTickets, extractApiError } from '../services/api';
 import {
   CATEGORIES,
-  DEPARTMENTS,
   PRIORITIES,
-  PRIORITY_COLORS,
   STATUSES,
-  STATUS_COLORS,
+  UI_TRANSLATIONS,
+  formatCategoryLabel,
+  formatPriorityLabel,
+  formatStatusLabel,
   formatDateTime,
+  formatLanguageLabel,
 } from '../utils/constants';
 
-export default function AdminDashboardPage() {
-  const [stats, setStats] = useState(null);
+export default function AdminDashboardPage({ uiLang = 'en' }) {
+  const t = UI_TRANSLATIONS[uiLang] || UI_TRANSLATIONS.en;
+
   const [tickets, setTickets] = useState([]);
-  const [departments, setDepartments] = useState(DEPARTMENTS);
-
-  const [search, setSearch] = useState('');
-  const [categoryFilter, setCategoryFilter] = useState('');
-  const [priorityFilter, setPriorityFilter] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
-  const [departmentFilter, setDepartmentFilter] = useState('');
-
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
 
-  const fetchDashboardData = useCallback(async () => {
+  const [filterLang, setFilterLang] = useState('all');
+  const [filterCat, setFilterCat] = useState('all');
+  const [filterStatus, setFilterStatus] = useState('all');
+  const [filterPriority, setFilterPriority] = useState('all');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const fetchDashboardData = async () => {
     setLoading(true);
-    setError('');
+    setErrorMsg('');
     try {
-      const [statsRes, ticketsRes, deptRes] = await Promise.all([
-        getDashboardStats(),
-        listTickets({
-          search,
-          category: categoryFilter,
-          priority: priorityFilter,
-          status: statusFilter,
-          department: departmentFilter,
-        }),
-        getDepartments().catch(() => []),
-      ]);
-
-      setStats(statsRes);
-      setTickets(ticketsRes);
-      if (Array.isArray(deptRes) && deptRes.length > 0) {
-        setDepartments(deptRes.map((d) => d.name));
-      }
+      const data = await getTickets();
+      setTickets(Array.isArray(data) ? data : []);
     } catch (err) {
-      setError(
-        extractApiError(
-          err,
-          'Could not load dashboard statistics from PostgreSQL.'
-        )
-      );
+      setErrorMsg(extractApiError(err, 'Could not load tickets from backend server.'));
     } finally {
       setLoading(false);
     }
-  }, [search, categoryFilter, priorityFilter, statusFilter, departmentFilter]);
+  };
 
   useEffect(() => {
     fetchDashboardData();
-  }, [fetchDashboardData]);
+  }, []);
 
-  const handleResetFilters = () => {
-    setSearch('');
-    setCategoryFilter('');
-    setPriorityFilter('');
-    setStatusFilter('');
-    setDepartmentFilter('');
-  };
+  const filteredTickets = tickets.filter((tk) => {
+    if (filterLang !== 'all' && (tk.language || '').split('-')[0] !== filterLang) return false;
+    if (filterCat !== 'all' && (tk.category || '').toLowerCase() !== filterCat.toLowerCase()) return false;
+    if (filterStatus !== 'all' && (tk.status || '').toLowerCase() !== filterStatus.toLowerCase()) return false;
+    if (filterPriority !== 'all' && (tk.priority || '').toLowerCase() !== filterPriority.toLowerCase()) return false;
 
-  const summaryCards = stats
-    ? [
-        {
-          label: 'Total Tickets',
-          value: stats.total_tickets,
-          icon: FolderKanban,
-          tone: 'kpi-navy',
-        },
-        {
-          label: 'Open Tickets',
-          value: stats.open_tickets,
-          icon: Inbox,
-          tone: 'kpi-blue',
-        },
-        {
-          label: 'In Progress',
-          value: stats.in_progress_tickets,
-          icon: Clock3,
-          tone: 'kpi-amber',
-        },
-        {
-          label: 'Resolved',
-          value: stats.resolved_tickets,
-          icon: CheckCircle2,
-          tone: 'kpi-green',
-        },
-        {
-          label: 'Critical Tickets',
-          value: stats.critical_tickets,
-          icon: AlertTriangle,
-          tone: 'kpi-red',
-        },
-      ]
-    : [];
+    if (searchQuery.trim()) {
+      const q = searchQuery.toLowerCase();
+      const code = (tk.ticket_code || tk.id || '').toLowerCase();
+      const name = (tk.citizen_name || tk.user_name || '').toLowerCase();
+      const trans = (tk.transcript || '').toLowerCase();
+      return code.includes(q) || name.includes(q) || trans.includes(q);
+    }
+
+    return true;
+  });
+
+  const totalCount = tickets.length;
+  const openCount = tickets.filter((t) => t.status === 'open').length;
+  const progressCount = tickets.filter((t) => t.status === 'in_progress').length;
+  const resolvedCount = tickets.filter((t) => t.status === 'resolved').length;
+  const urgentCount = tickets.filter((t) => t.priority === 'urgent' || t.priority === 'critical').length;
 
   return (
     <div className="page-container">
       <div className="container">
-        <div className="prototype-banner">
-          <ShieldAlert size={18} />
-          <span>
-            <strong>Prototype Admin Access:</strong> Authentication is not
-            enabled in this hackathon MVP. All figures and tickets below are
-            queried live from PostgreSQL.
-          </span>
-        </div>
-
-        <div className="page-header dashboard-header">
+        <div className="dashboard-header mb-20">
           <div>
-            <span className="section-kicker">Operations Console</span>
-            <h1>Admin Complaint Dashboard</h1>
-            <p className="page-subtitle">
-              Real-time analytics, department workload distribution, and ticket
-              triage queue.
-            </p>
+            <span className="section-kicker">{t.adminKicker}</span>
+            <h1>{t.navAdmin}</h1>
+            <p className="page-subtitle">{t.adminSubtitle}</p>
           </div>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={fetchDashboardData}
-            disabled={loading}
-          >
+          <button type="button" className="btn btn-secondary btn-sm" onClick={fetchDashboardData} disabled={loading}>
             <RefreshCw size={16} className={loading ? 'spin' : ''} />
-            Refresh Data
+            {t.refreshData}
           </button>
         </div>
 
-        {error && (
+        {errorMsg && (
           <div className="alert alert-error mb-20">
             <AlertCircle size={18} />
-            <div>{error}</div>
+            <div>{errorMsg}</div>
           </div>
         )}
 
-        {stats && (
-          <>
-            <section className="kpi-grid">
-              {summaryCards.map((card) => {
-                const Icon = card.icon;
-                return (
-                  <div key={card.label} className={`card kpi-card ${card.tone}`}>
-                    <div className="kpi-top">
-                      <span className="kpi-label">{card.label}</span>
-                      <Icon size={20} className="kpi-icon" />
-                    </div>
-                    <div className="kpi-value">{card.value}</div>
-                  </div>
-                );
-              })}
-            </section>
-
-            <section className="charts-grid">
-              <div className="card chart-card">
-                <h3>Tickets by Category</h3>
-                <div className="chart-wrap">
-                  <ResponsiveContainer width="100%" height={260}>
-                    <BarChart
-                      data={stats.by_category}
-                      margin={{ top: 10, right: 16, left: -12, bottom: 32 }}
-                    >
-                      <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-                      <XAxis
-                        dataKey="name"
-                        tick={{ fontSize: 11, fill: '#64748B' }}
-                        interval={0}
-                        angle={-18}
-                        textAnchor="end"
-                      />
-                      <YAxis
-                        allowDecimals={false}
-                        tick={{ fontSize: 12, fill: '#64748B' }}
-                      />
-                      <Tooltip />
-                      <Bar
-                        dataKey="count"
-                        name="Tickets"
-                        fill="#172554"
-                        radius={[6, 6, 0, 0]}
-                      />
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
-              </div>
-
-              <div className="card chart-card">
-                <h3>Tickets by Priority</h3>
-                <div className="chart-wrap">
-                  <ResponsiveContainer width="100%" height={260}>
-                    <BarChart
-                      data={stats.by_priority}
-                      margin={{ top: 10, right: 16, left: -12, bottom: 8 }}
-                    >
-                      <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-                      <XAxis
-                        dataKey="name"
-                        tick={{ fontSize: 12, fill: '#64748B' }}
-                      />
-                      <YAxis
-                        allowDecimals={false}
-                        tick={{ fontSize: 12, fill: '#64748B' }}
-                      />
-                      <Tooltip />
-                      <Bar dataKey="count" name="Tickets" radius={[6, 6, 0, 0]}>
-                        {stats.by_priority.map((entry) => (
-                          <Cell
-                            key={entry.name}
-                            fill={PRIORITY_COLORS[entry.name] || '#0D9488'}
-                          />
-                        ))}
-                      </Bar>
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
-              </div>
-
-              <div className="card chart-card">
-                <h3>Tickets by Department</h3>
-                <div className="chart-wrap">
-                  <ResponsiveContainer width="100%" height={260}>
-                    <BarChart
-                      data={stats.by_department}
-                      layout="vertical"
-                      margin={{ top: 8, right: 20, left: 20, bottom: 8 }}
-                    >
-                      <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-                      <XAxis
-                        type="number"
-                        allowDecimals={false}
-                        tick={{ fontSize: 12, fill: '#64748B' }}
-                      />
-                      <YAxis
-                        type="category"
-                        dataKey="name"
-                        width={165}
-                        tick={{ fontSize: 11, fill: '#475569' }}
-                      />
-                      <Tooltip />
-                      <Bar
-                        dataKey="count"
-                        name="Tickets"
-                        fill="#0D9488"
-                        radius={[0, 6, 6, 0]}
-                      />
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
-              </div>
-
-              <div className="card chart-card">
-                <h3>Tickets by Status</h3>
-                <div className="chart-wrap">
-                  <ResponsiveContainer width="100%" height={260}>
-                    <PieChart>
-                      <Pie
-                        data={stats.by_status}
-                        dataKey="count"
-                        nameKey="name"
-                        cx="50%"
-                        cy="50%"
-                        innerRadius={52}
-                        outerRadius={88}
-                        paddingAngle={3}
-                        label={({ name, count }) => `${name}: ${count}`}
-                      >
-                        {stats.by_status.map((entry) => (
-                          <Cell
-                            key={entry.name}
-                            fill={STATUS_COLORS[entry.name] || '#64748B'}
-                          />
-                        ))}
-                      </Pie>
-                      <Tooltip />
-                    </PieChart>
-                  </ResponsiveContainer>
-                </div>
-              </div>
-            </section>
-          </>
-        )}
-
-        <section className="card table-card mt-20">
-          <div className="table-header-row">
-            <div>
-              <h2>Recent Support Tickets</h2>
-              <p className="muted-text">
-                Search by ticket ID, user name, or complaint text and filter by
-                attributes.
-              </p>
+        <div className="kpi-grid">
+          <div className="kpi-card">
+            <div className="kpi-top">
+              <span className="kpi-label">{t.totalTickets}</span>
+              <Inbox size={20} className="kpi-icon" />
             </div>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={handleResetFilters}
-            >
-              <Filter size={15} />
-              Clear Filters
-            </button>
+            <div className="kpi-value">{totalCount}</div>
           </div>
+          <div className="kpi-card">
+            <div className="kpi-top">
+              <span className="kpi-label">{t.kpiOpen}</span>
+              <Clock size={20} className="kpi-icon" />
+            </div>
+            <div className="kpi-value">{openCount}</div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-top">
+              <span className="kpi-label">{t.kpiInProgress}</span>
+              <BarChart3 size={20} className="kpi-icon" />
+            </div>
+            <div className="kpi-value">{progressCount}</div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-top">
+              <span className="kpi-label">{t.kpiResolved}</span>
+              <CheckCircle2 size={20} className="kpi-icon" />
+            </div>
+            <div className="kpi-value">{resolvedCount}</div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-top">
+              <span className="kpi-label">{t.kpiUrgent}</span>
+              <AlertCircle size={20} className="kpi-icon" />
+            </div>
+            <div className="kpi-value">{urgentCount}</div>
+          </div>
+        </div>
 
+        <div className="card mb-20">
           <div className="filters-grid">
             <div className="search-input-wrap">
               <Search size={16} className="search-icon" />
               <input
                 type="text"
                 className="input input-with-icon"
-                placeholder="Search ID, name, or complaint..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                placeholder={t.searchPlaceholder}
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
               />
             </div>
 
-            <select
-              className="select"
-              value={categoryFilter}
-              onChange={(e) => setCategoryFilter(e.target.value)}
-              aria-label="Filter by category"
-            >
-              <option value="">All Categories</option>
-              {CATEGORIES.map((cat) => (
-                <option key={cat} value={cat}>
-                  {cat}
+            <select className="select" value={filterLang} onChange={(e) => setFilterLang(e.target.value)}>
+              <option value="all">{t.allLanguages}</option>
+              <option value="kn">Kannada (ಕನ್ನಡ)</option>
+              <option value="hi">Hindi (हिन्दी)</option>
+              <option value="ta">Tamil (தமிழ்)</option>
+              <option value="te">Telugu (తెలుగు)</option>
+              <option value="ml">Malayalam (മലയാളം)</option>
+            </select>
+
+            <select className="select" value={filterCat} onChange={(e) => setFilterCat(e.target.value)}>
+              <option value="all">{t.allCategories}</option>
+              {CATEGORIES.map((c) => (
+                <option key={c} value={c}>
+                  {formatCategoryLabel(c, uiLang)}
                 </option>
               ))}
             </select>
 
-            <select
-              className="select"
-              value={priorityFilter}
-              onChange={(e) => setPriorityFilter(e.target.value)}
-              aria-label="Filter by priority"
-            >
-              <option value="">All Priorities</option>
-              {PRIORITIES.map((pri) => (
-                <option key={pri} value={pri}>
-                  {pri}
+            <select className="select" value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)}>
+              <option value="all">{t.allStatuses}</option>
+              {STATUSES.map((s) => (
+                <option key={s} value={s}>
+                  {formatStatusLabel(s, uiLang)}
                 </option>
               ))}
             </select>
 
-            <select
-              className="select"
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              aria-label="Filter by status"
-            >
-              <option value="">All Statuses</option>
-              {STATUSES.map((st) => (
-                <option key={st} value={st}>
-                  {st}
-                </option>
-              ))}
-            </select>
-
-            <select
-              className="select"
-              value={departmentFilter}
-              onChange={(e) => setDepartmentFilter(e.target.value)}
-              aria-label="Filter by department"
-            >
-              <option value="">All Departments</option>
-              {departments.map((dept) => (
-                <option key={dept} value={dept}>
-                  {dept}
+            <select className="select" value={filterPriority} onChange={(e) => setFilterPriority(e.target.value)}>
+              <option value="all">{t.allPriorities}</option>
+              {PRIORITIES.map((p) => (
+                <option key={p} value={p}>
+                  {formatPriorityLabel(p, uiLang)}
                 </option>
               ))}
             </select>
@@ -416,84 +190,70 @@ export default function AdminDashboardPage() {
 
           {loading ? (
             <div className="table-state">
-              <Loader2 size={28} className="spin" />
-              <p>Loading tickets from PostgreSQL...</p>
+              <Loader2 size={32} className="spin" />
+              <p>Loading administrative dashboard...</p>
             </div>
-          ) : tickets.length === 0 ? (
+          ) : filteredTickets.length === 0 ? (
             <div className="table-state">
-              <Inbox size={34} className="empty-icon" />
-              <h3>No Tickets Found</h3>
-              <p>
-                No complaints match the current filters, or no tickets have been
-                submitted yet.
-              </p>
-              <Link to="/submit" className="btn btn-accent btn-sm">
-                Submit First Complaint
-              </Link>
+              <Filter size={32} className="empty-icon" />
+              <h3>No Tickets Match Filters</h3>
+              <p>Try clearing your search query or selecting alternate dropdown filters.</p>
             </div>
           ) : (
             <div className="table-responsive">
               <table className="tickets-table">
                 <thead>
                   <tr>
-                    <th>Ticket ID</th>
-                    <th>Complaint (English)</th>
-                    <th>Category</th>
-                    <th>Priority</th>
-                    <th>Sentiment</th>
-                    <th>Department</th>
-                    <th>Status</th>
-                    <th>Date</th>
-                    <th>Action</th>
+                    <th>{t.thCode}</th>
+                    <th>{t.thCitizen}</th>
+                    <th>{t.thPreview}</th>
+                    <th>{t.thCategory}</th>
+                    <th>{t.thPriority}</th>
+                    <th>{t.thStatus}</th>
+                    <th>{t.thDepartment}</th>
+                    <th>{t.thDate}</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {tickets.map((t) => (
-                    <tr key={t.id}>
-                      <td>
-                        <Link
-                          to={`/admin/tickets/${encodeURIComponent(t.ticket_code)}`}
-                          className="ticket-link"
-                        >
-                          {t.ticket_code}
-                        </Link>
-                      </td>
-                      <td className="complaint-cell">
-                        <div className="complaint-preview">
-                          {t.english_translation}
-                        </div>
-                        <div className="complaint-user">
-                          By: {t.user?.name || 'Unknown'}
-                        </div>
-                      </td>
-                      <td>{t.category}</td>
-                      <td>
-                        <PriorityBadge priority={t.priority} />
-                      </td>
-                      <td>
-                        <SentimentBadge sentiment={t.sentiment} />
-                      </td>
-                      <td>{t.department}</td>
-                      <td>
-                        <StatusBadge status={t.status} />
-                      </td>
-                      <td className="date-cell">{formatDateTime(t.created_at)}</td>
-                      <td>
-                        <Link
-                          to={`/admin/tickets/${encodeURIComponent(t.ticket_code)}`}
-                          className="btn btn-secondary btn-xs"
-                        >
-                          <Eye size={14} />
-                          View
-                        </Link>
-                      </td>
-                    </tr>
-                  ))}
+                  {filteredTickets.map((tk) => {
+                    const code = tk.ticket_code || tk.id;
+                    return (
+                      <tr key={code}>
+                        <td>
+                          <Link to={`/admin/tickets/${code}`} className="ticket-link">
+                            {code}
+                          </Link>
+                        </td>
+                        <td>
+                          <div>
+                            <strong>{tk.citizen_name || tk.user_name || 'Anonymous'}</strong>
+                            <div className="complaint-user">{formatLanguageLabel(tk.language)}</div>
+                          </div>
+                        </td>
+                        <td className="complaint-cell">
+                          <div className="complaint-preview">
+                            {tk.transcript_corrected || tk.english_translation || tk.transcript}
+                          </div>
+                        </td>
+                        <td>{formatCategoryLabel(tk.category, uiLang)}</td>
+                        <td>
+                          <PriorityBadge priority={tk.priority || 'medium'} lang={uiLang} />
+                        </td>
+                        <td>
+                          <Link to={`/admin/tickets/${code}`} style={{ textDecoration: 'none' }}>
+                            <StatusBadge status={tk.status || 'open'} lang={uiLang} />
+                          </Link>
+                        </td>
+                        <td>{tk.department || tk.queue || 'General'}</td>
+                        <td className="date-cell">{formatDateTime(tk.created_at, uiLang)}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           )}
-        </section>
+        </div>
       </div>
     </div>
   );

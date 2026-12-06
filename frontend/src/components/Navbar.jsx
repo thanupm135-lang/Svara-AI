@@ -1,88 +1,59 @@
-import { useState } from 'react';
-import { Link, NavLink } from 'react-router-dom';
-import { AudioLines, Menu, ShieldCheck, X } from 'lucide-react';
+import React from 'react';
+import { Link, useLocation } from 'react-router-dom';
+import { Mic, Globe } from 'lucide-react';
+import { UI_TRANSLATIONS } from '../utils/constants';
 
-export default function Navbar() {
-  const [mobileOpen, setMobileOpen] = useState(false);
-
-  const navLinks = [
-    { to: '/', label: 'Home', end: true },
-    { to: '/submit', label: 'Submit Complaint' },
-    { to: '/track', label: 'Track Ticket' },
-    { to: '/admin', label: 'Admin Dashboard' },
-  ];
+export default function Navbar({ uiLang, setUiLang }) {
+  const location = useLocation();
+  const t = UI_TRANSLATIONS[uiLang] || UI_TRANSLATIONS.en || {};
 
   return (
-    <header className="navbar">
-      <div className="container navbar-inner">
-        <Link to="/" className="brand" onClick={() => setMobileOpen(false)}>
-          <span className="brand-icon">
-            <AudioLines size={20} />
-          </span>
-          <span className="brand-text">
-            SVARA<span className="brand-accent">-AI</span>
-          </span>
+    <nav className="navbar">
+      <div className="container nav-container">
+        <Link to="/" className="nav-brand">
+          <Mic size={24} style={{ color: '#0d9488' }} />
+          <span>SVARA-AI</span>
         </Link>
 
-        <nav className="nav-links-desktop" aria-label="Primary Navigation">
-          {navLinks.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              end={item.end}
-              className={({ isActive }) =>
-                `nav-link ${isActive ? 'nav-link-active' : ''}`
-              }
-            >
-              {item.label}
-            </NavLink>
-          ))}
-        </nav>
+        <ul className="nav-links">
+          <li>
+            <Link to="/" className={`nav-link ${location.pathname === '/' ? 'active' : ''}`}>
+              {t.navHome || 'Home'}
+            </Link>
+          </li>
+          <li>
+            <Link to="/submit" className={`nav-link ${location.pathname === '/submit' ? 'active' : ''}`}>
+              {t.navSubmit || 'Submit Complaint'}
+            </Link>
+          </li>
+          <li>
+            <Link to="/track" className={`nav-link ${location.pathname === '/track' ? 'active' : ''}`}>
+              {t.navTrack || 'Track Ticket'}
+            </Link>
+          </li>
+          <li>
+            <Link to="/admin" className={`nav-link ${location.pathname === '/admin' ? 'active' : ''}`}>
+              {t.navAdmin || 'Admin Dashboard'}
+            </Link>
+          </li>
+        </ul>
 
-        <div className="nav-right-desktop">
-          <span className="lang-pill" title="Supported languages in this MVP">
-            <ShieldCheck size={14} />
-            ಕನ್ನಡ &bull; हिन्दी
-          </span>
-          <Link to="/submit" className="btn btn-accent btn-sm">
-            Raise Ticket
-          </Link>
-        </div>
-
-        <button
-          type="button"
-          className="mobile-menu-btn"
-          aria-label="Toggle navigation menu"
-          onClick={() => setMobileOpen((prev) => !prev)}
-        >
-          {mobileOpen ? <X size={22} /> : <Menu size={22} />}
-        </button>
-      </div>
-
-      {mobileOpen && (
-        <div className="mobile-drawer">
-          {navLinks.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              end={item.end}
-              onClick={() => setMobileOpen(false)}
-              className={({ isActive }) =>
-                `mobile-nav-link ${isActive ? 'mobile-nav-link-active' : ''}`
-              }
-            >
-              {item.label}
-            </NavLink>
-          ))}
-          <Link
-            to="/submit"
-            className="btn btn-accent btn-full"
-            onClick={() => setMobileOpen(false)}
+        <div className="nav-actions">
+          <Globe size={18} style={{ color: '#94a3b8' }} />
+          <select
+            className="nav-lang-select"
+            value={uiLang}
+            onChange={(e) => setUiLang(e.target.value)}
           >
-            Raise Ticket
-          </Link>
+            <option value="en">English</option>
+            <option value="hi">हिन्दी (Hindi)</option>
+            <option value="kn">ಕನ್ನಡ (Kannada)</option>
+            <option value="ta">தமிழ் (Tamil)</option>
+            <option value="te">తెలుగు (Telugu)</option>
+            <option value="ml">മലയാളം (Malayalam)</option>
+          </select>
         </div>
-      )}
-    </header>
+      </div>
+    </nav>
   );
 }
